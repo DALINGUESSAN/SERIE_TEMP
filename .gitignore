@@ -1,0 +1,7 @@
+.Rproj.user
+.quarto
+*_files/
+.venv/
+venv/
+__pycache__/
+*_files/

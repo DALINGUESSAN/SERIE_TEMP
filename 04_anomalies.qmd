@@ -1,0 +1,174 @@
+---
+title: "Simulation d'anomalies et protocole d'evaluation"
+format: pdf
+execute:
+  warming: false
+  message: false
+---
+
+```{r}
+library(tidyverse)
+library(forecast)
+
+resultats_baseline <- readRDS("data/processed/baseline_models.rds")
+monthly            <- readRDS("data/processed/monthly.rds")
+```
+
+```{r}
+#fonction-evaluation
+
+# Pour UNE serie : on remonte le temps sur les 12 derniers mois.
+# A chaque mois, on refit le modele sur tout ce qui precede, on previoit le mois suivant
+# avec son IC 95%, et on teste si une anomalie injectee a cet endroit serait detectee
+# (= valeur hors de l'IC). Le scenario "controle" (valeur reelle, non modifiee) sert a
+# mesurer le taux de FAUX POSITIFS de la methode.
+evaluer_serie <- function(nom, r, h_eval = 12, facteurs = c(1.5, 2, 3, 5)) {
+  serie <- r$serie
+  n <- length(serie)
+  
+  map_dfr((n - h_eval + 1):n, function(i) {
+    train_part  <- window(serie, end = time(serie)[i - 1])
+    vraie_valeur <- as.numeric(serie[i])
+    
+    mod <- tryCatch(auto.arima(train_part, seasonal = TRUE), error = function(e) NULL)
+    if (is.null(mod)) return(NULL)
+    
+    fc   <- forecast(mod, h = 1, level = 95)
+    bas  <- as.numeric(fc$lower[1])
+    haut <- as.numeric(fc$upper[1])
+    
+    bind_rows(
+      # controle : valeur reelle, non modifiee -> mesure le taux de fausses alertes
+      tibble(serie = nom, mois = i, scenario = "controle",
+             valeur_test = vraie_valeur,
+             detecte = vraie_valeur < bas | vraie_valeur > haut),
+      # pics artificiels de differentes intensites -> "montant anormalement eleve"
+      map_dfr(facteurs, \(f) tibble(
+        serie = nom, mois = i, scenario = paste0("pic_x", f),
+        valeur_test = vraie_valeur * f,
+        detecte = (vraie_valeur * f) < bas | (vraie_valeur * f) > haut
+      )),
+      # absence totale -> "depense recurrente absente"
+      tibble(serie = nom, mois = i, scenario = "absence",
+             valeur_test = 0,
+             detecte = 0 < bas | 0 > haut)
+    )
+  })
+}
+```
+
+```{r}
+# lancement
+
+  evaluation <- map2_dfr(names(resultats_baseline), resultats_baseline, evaluer_serie)
+
+```
+
+```{r}
+# synthese
+
+# le resultat central : taux de detection par scenario
+resultats_protocole <- evaluation |>
+  group_by(scenario) |>
+  summarise(taux_detection = mean(detecte), n = n(), .groups = "drop") |>
+  arrange(scenario)
+
+resultats_protocole
+```
+
+```{r}
+# visualisation
+
+evaluation |>
+  ggplot(aes(x = scenario, fill = detecte)) +
+  geom_bar(position = "fill") +
+  coord_flip() +
+  labs(y = "proportion detectee", x = NULL, title = "Taux de detection par type d'anomalie injectee")
+```
+
+```{r}
+# fonction-evaluation-generique
+
+# version generalisee : part directement de store/family (pas d'un modele deja fitte)
+# reutilise pour n'importe quelle serie, y compris celles de la Phase 3
+evaluer_serie_depuis_data <- function(store, fam, data = monthly, h_eval = 12,
+                                      facteurs = c(1.5, 2, 3, 5)) {
+  s <- data |> filter(store_nbr == store, family == fam) |> arrange(month)
+  serie <- ts(s$sales, start = c(2013, 1), frequency = 12)
+  n <- length(serie)
+  if (n < h_eval + 24) return(NULL)   # pas assez d'historique pour refitter 12 fois
+  
+  nom <- paste(store, fam, sep = "_")
+  
+  map_dfr((n - h_eval + 1):n, function(i) {
+    train_part  <- window(serie, end = time(serie)[i - 1])
+    vraie_valeur <- as.numeric(serie[i])
+    
+    mod <- tryCatch(auto.arima(train_part, seasonal = TRUE), error = function(e) NULL)
+    if (is.null(mod)) return(NULL)
+    
+    fc   <- forecast(mod, h = 1, level = 95)
+    bas  <- as.numeric(fc$lower[1])
+    haut <- as.numeric(fc$upper[1])
+    
+    bind_rows(
+      tibble(serie = nom, mois = i, scenario = "controle",
+             valeur_test = vraie_valeur,
+             detecte = vraie_valeur < bas | vraie_valeur > haut),
+      map_dfr(facteurs, \(f) tibble(
+        serie = nom, mois = i, scenario = paste0("pic_x", f),
+        valeur_test = vraie_valeur * f,
+        detecte = (vraie_valeur * f) < bas | (vraie_valeur * f) > haut
+      )),
+      tibble(serie = nom, mois = i, scenario = "absence",
+             valeur_test = 0,
+             detecte = 0 < bas | 0 > haut)
+    )
+  })
+}
+```
+
+```{r}
+#series-problematiques
+
+resultats_echelle <- readRDS("data/processed/resultats_echelle.rds")
+
+set.seed(42)
+series_problematiques <- resultats_echelle |>
+  filter(residus_blancs == FALSE) |>
+  slice_sample(n = 4)
+
+series_problematiques |> select(store, family)
+```
+
+```{r}
+# lancement-comparaison
+
+
+  evaluation_problematique <- map2_dfr(
+    series_problematiques$store, series_problematiques$family,
+    evaluer_serie_depuis_data
+  )
+  
+  # etiquette les deux groupes pour comparer
+  comparaison <- bind_rows(
+    evaluation        |> mutate(groupe = "series_propres"),
+    evaluation_problematique |> mutate(groupe = "series_problematiques")
+  )
+```
+
+```{r}
+# synthese-comparaison
+  comparaison |>
+    group_by(groupe, scenario) |>
+    summarise(taux_detection = mean(detecte), n = n(), .groups = "drop") |>
+    arrange(scenario, groupe)
+```
+
+```{r}
+# sauvegarde-comparaison
+
+saveRDS(evaluation, "data/processed/evaluation_anomalies.rds")
+saveRDS(resultats_protocole, "data/processed/resultats_protocole.rds")
+saveRDS(comparaison, "data/processed/comparaison_groupes.rds")
+```

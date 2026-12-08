@@ -1,0 +1,112 @@
+---
+title: "Baseline ARIMA/SARIMA"
+format: pdf
+execute:
+  warning: false
+  message: false
+---
+
+```{r}
+library(tidyverse)
+library(forecast)
+library(tseries)
+library(urca)
+library(lmtest)
+
+monthly    <- readRDS("data/processed/monthly.rds")
+top_series <- readRDS("data/processed/top_series.rds")
+# ... direct, pas besoin de refaire tout l'import/merge des CSV
+```
+
+```{r}
+# fonction-pipeline
+
+# fonction qui fait tout le travail pour UNE série : extraction, modèle, résidus, prévision
+analyser_serie <- function(store, fam, data = monthly) {
+  s <- data |> filter(store_nbr == store, family == fam) |> arrange(month)
+  serie <- ts(s$sales, start = c(2013, 1), frequency = 12)
+  
+  mod <- auto.arima(serie, seasonal = TRUE, stepwise = FALSE, approximation = FALSE)
+  res_blanc <- Box.test(residuals(mod), lag = 12, type = "Ljung-Box")$p.value > 0.05
+  fc <- forecast(mod, h = 6, level = 95)
+  
+  list(
+    store = store, family = fam,
+    serie = serie, modele = mod,
+    residus_blancs = res_blanc,
+    aic = AIC(mod), bic = BIC(mod),
+    prevision = fc
+  )
+}
+
+
+```
+
+```{r}
+# choix-serie
+
+# tes 3-4 séries candidates : adapte les valeurs selon ce que top_series t'a montré en Phase 1
+candidats <- tibble(
+  store_nbr = c(44, 44, 3, 44),
+  family    = c("GROCERY I", "BEVERAGES", "BEVERAGES", "DAIRY")   # DAIRY = test sur une famille hors du top 10
+)
+candidats
+```
+
+```{r}
+# lancement
+
+resultats <- map2(candidats$store_nbr, candidats$family, analyser_serie)
+names(resultats) <- paste(candidats$store_nbr, candidats$family, sep = "_")
+
+```
+
+```{r}
+# tableau-recap
+
+# le "Jalon 1" : un coup d'oeil sur toutes les séries testées
+tableau <- map_dfr(resultats, \(r) tibble(
+  store = r$store, family = r$family,
+  modele = paste0("ARIMA(", paste(arimaorder(r$modele), collapse = ","), ")"),
+  residus_blancs = r$residus_blancs,
+  AIC = r$aic, BIC = r$bic
+))
+tableau
+```
+
+```{r}
+# visualisation-ajustements
+
+library(patchwork)
+
+plots_ajustement <- purrr::imap(resultats, function(r, nom) {
+  autoplot(r$serie) +
+    autolayer(fitted(r$modele), series = "Ajuste") +
+    labs(title = nom, x = NULL, y = "Ventes") +
+    theme_minimal() +
+    theme(legend.position = "none")
+})
+
+wrap_plots(plots_ajustement, ncol = 2)
+
+```
+
+```{r}
+#diagnostics-residus
+
+  #| results: asis
+purrr::iwalk(resultats, function(r, nom) {
+  cat("####", nom, "\n\n")
+  print(checkresiduals(r$modele, plot = TRUE))
+  cat("\n\n")
+})
+
+```
+
+```{r}
+# sauvegarde
+
+dir.create("data/processed", showWarnings = FALSE, recursive = TRUE)
+saveRDS(resultats, "data/processed/baseline_models.rds")
+saveRDS(tableau,   "data/processed/baseline_tableau.rds")
+```
